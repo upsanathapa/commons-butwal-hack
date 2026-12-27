@@ -31,6 +31,7 @@ import {
   toggleHelper,
 } from './lib/api'
 import { t, catLabel, getLang, setLang } from './lib/i18n'
+import { AI_HELP_CONTENT, findAIHelpTopic } from './lib/aiHelp'
 import {
   CATEGORY_NAMES,
   categoryInfo,
@@ -156,7 +157,25 @@ function Locator({ tick, onFound, onError }) {
   return null
 }
 
+function ResizeMapOnShow({ active }) {
+  const map = useMap()
+
+  useEffect(() => {
+    if (!active) return undefined
+
+    const frame = requestAnimationFrame(() => {
+      map.invalidateSize({ pan: false })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [active, map])
+
+  return null
+}
+
 export default function App() {
+  const [screen, setScreen] = useState('home')
+  const [chatInput, setChatInput] = useState('')
+  const [chatMessages, setChatMessages] = useState([])
   const [showAbout, setShowAbout] = useState(false)
   const [lang, setLangState] = useState(getLang)
   const [issues, setIssues] = useState([])
@@ -437,8 +456,133 @@ export default function App() {
   const fixed = issues.filter((i) => isFixed(i)).length
   const confirmations = issues.reduce((sum, i) => sum + i.confirmations, 0)
 
+  function askAIHelp(question) {
+    const topicKey = findAIHelpTopic(question)
+    const reply = topicKey
+      ? AI_HELP_CONTENT.topics[topicKey].answer[lang]
+      : AI_HELP_CONTENT.fallback[lang]
+
+    setChatMessages((messages) => [
+      ...messages,
+      { role: 'user', text: question },
+      { role: 'assistant', text: reply },
+    ])
+    setChatInput('')
+  }
+
   return (
-    <div className="app">
+    <>
+      {screen === 'home' && (
+        <main className="landing-screen">
+          <div className="landing-orb landing-orb-peach" aria-hidden="true" />
+          <div className="landing-orb landing-orb-lime" aria-hidden="true" />
+          <div className="landing-orb landing-orb-blue" aria-hidden="true" />
+          <div className="landing-content">
+            <p className="landing-eyebrow">COMMUNITY • CARE • ACTION</p>
+            <h1>Sudhaar Butwal</h1>
+            <p className="landing-lead">
+              Helpful local guidance and a map for a better neighbourhood.
+            </p>
+            <div className="landing-cards">
+              <button
+                className="landing-card landing-card-help"
+                onClick={() => setScreen('help')}
+              >
+                <span className="landing-card-icon" aria-hidden="true">✦</span>
+                <span className="landing-card-title">AI Help</span>
+                <span className="landing-card-copy">
+                  Get guidance on common ward services
+                </span>
+                <span className="landing-card-arrow" aria-hidden="true">→</span>
+              </button>
+              <button
+                className="landing-card landing-card-map"
+                onClick={() => setScreen('map')}
+              >
+                <span className="landing-card-icon" aria-hidden="true">⌖</span>
+                <span className="landing-card-title">Issue Map</span>
+                <span className="landing-card-copy">
+                  Report and follow neighbourhood issues
+                </span>
+                <span className="landing-card-arrow" aria-hidden="true">→</span>
+              </button>
+            </div>
+          </div>
+        </main>
+      )}
+
+      {screen === 'help' && (
+        <main className="help-screen">
+          <header className="help-header">
+            <button className="screen-back" onClick={() => setScreen('home')}>
+              ← Back
+            </button>
+            <h1>AI Help</h1>
+            <div className="lang">
+              <button className={lang === 'en' ? 'on' : ''} onClick={() => switchLang('en')}>
+                EN
+              </button>
+              <button className={lang === 'ne' ? 'on' : ''} onClick={() => switchLang('ne')}>
+                नेपाली
+              </button>
+            </div>
+          </header>
+          <section className="help-chat" aria-label="Guided ward services assistant">
+            <div className="help-intro">
+              <div className="help-avatar" aria-hidden="true">✦</div>
+              <div>
+                <h2>{lang === 'ne' ? 'नमस्कार! म कसरी सहयोग गर्न सक्छु?' : 'Namaste! How can I help?'}</h2>
+                <p>
+                  {lang === 'ne'
+                    ? 'तलका चार विषयमध्ये एउटा छान्नुहोस् वा आफ्नो प्रश्न लेख्नुहोस्।'
+                    : 'Choose one of these four topics or type your question.'}
+                </p>
+              </div>
+            </div>
+            <div className="help-questions" aria-label="Common questions">
+              {Object.values(AI_HELP_CONTENT.topics).map((topic) => (
+                <button
+                  key={topic.question.en}
+                  className="help-question"
+                  onClick={() => askAIHelp(topic.question[lang])}
+                >
+                  {topic.question[lang]}
+                </button>
+              ))}
+            </div>
+            <div className="help-messages" aria-live="polite">
+              {chatMessages.map((message, index) => (
+                <p
+                  className={`help-message help-message-${message.role}`}
+                  key={`${index}-${message.role}`}
+                >
+                  {message.text}
+                </p>
+              ))}
+            </div>
+            <form
+              className="help-compose"
+              onSubmit={(event) => {
+                event.preventDefault()
+                const question = chatInput.trim()
+                if (question) askAIHelp(question)
+              }}
+            >
+              <input
+                value={chatInput}
+                onChange={(event) => setChatInput(event.target.value)}
+                placeholder={lang === 'ne' ? 'आफ्नो प्रश्न लेख्नुहोस्…' : 'Type your question…'}
+                aria-label={lang === 'ne' ? 'आफ्नो प्रश्न लेख्नुहोस्' : 'Type your question'}
+              />
+              <button type="submit" disabled={!chatInput.trim()}>
+                {lang === 'ne' ? 'पठाउनुहोस्' : 'Send'}
+              </button>
+            </form>
+          </section>
+        </main>
+      )}
+
+      <div className="app" style={{ display: screen === 'map' ? 'flex' : 'none' }}>
       <header className="header">
         <div className="brand">
           <Logo size={42} />
@@ -448,6 +592,9 @@ export default function App() {
           </div>
         </div>
         <div className="header-right">
+          <button className="how-btn map-back" onClick={() => setScreen('home')}>
+            ← Back
+          </button>
           <div className="stats">
             <div className="stat">
               <b>{issues.length}</b>
@@ -643,6 +790,7 @@ export default function App() {
 
         <div className="map-wrap">
           <MapContainer center={CENTER} zoom={17} maxZoom={19}>
+  <ResizeMapOnShow active={screen === 'map'} />
   <ClosePopupWhenReporting pending={pending} />
             <LayersControl key={lang} position="topright">
               <LayersControl.BaseLayer checked name={t('layer_streets')}>
@@ -952,6 +1100,7 @@ export default function App() {
       )}
 
       {toast && <div className={`toast toast-${toast.type}`}>{t(toast.key)}</div>}
-    </div>
+      </div>
+    </>
   )
 }
