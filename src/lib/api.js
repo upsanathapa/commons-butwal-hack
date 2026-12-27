@@ -146,14 +146,117 @@ export async function flagIssue(issueId) {
 }
 
 export async function isAdmin() {
-  const { data: s } = await supabase.auth.getSession();
-  if (!s.session) return false;
-  const { data } = await supabase
-    .from("admins")
-    .select("user_id")
-    .eq("user_id", s.session.user.id)
+  const {
+    data: { session },
+    error: sessionError,
+  } = await supabase.auth.getSession();
+  if (sessionError) throw sessionError;
+  if (!session) return false;
+
+  const { data, error } = await supabase.rpc("is_commons_admin");
+  if (error) throw error;
+  return data === true;
+}
+
+export async function fetchNotices({ includePending = false } = {}) {
+  let query = supabase
+    .from("notices")
+    .select("id, title, body, source_url, status, created_at")
+    .order("created_at", { ascending: false });
+
+  if (!includePending) query = query.eq("status", "approved");
+
+  const { data, error } = await query;
+  if (error) throw error;
+  return data || [];
+}
+
+export async function createNotice(notice) {
+  const { error } = await supabase.from("notices").insert(notice);
+  if (error) throw error;
+}
+
+export async function updateNotice(id, notice) {
+  const { data, error } = await supabase
+    .from("notices")
+    .update(notice)
+    .eq("id", id)
+    .select("id");
+
+  if (error) throw error;
+  if (!data?.length) throw new Error("not_allowed");
+}
+
+export async function reviewNotice(id, status) {
+  if (!["approved", "rejected"].includes(status)) {
+    throw new Error("Invalid notice review status.");
+  }
+
+  const { data, error } = await supabase
+    .from("notices")
+    .update({ status })
+    .eq("id", id)
+    .select("id");
+
+  if (error) throw error;
+  if (!data?.length) throw new Error("not_allowed");
+}
+
+export async function deleteNotice(id) {
+  const { data, error } = await supabase
+    .from("notices")
+    .delete()
+    .eq("id", id)
+    .select("id");
+
+  if (error) throw error;
+  if (!data?.length) throw new Error("not_allowed");
+}
+
+export async function fetchWorkshops() {
+  const { data, error } = await supabase
+    .from("workshops")
+    .select("id, title, details, location_name, lat, lng, starts_at, ends_at, created_at")
+    .order("starts_at", { ascending: true });
+
+  if (error) throw error;
+  return data || [];
+}
+
+export async function createWorkshop(workshop) {
+  const { data, error } = await supabase
+    .from("workshops")
+    .insert(workshop)
+    .select("id, title, details, location_name, lat, lng, starts_at, ends_at, created_at")
+    .single();
+
+  if (error) throw error;
+  return data;
+}
+
+export async function updateWorkshop(id, workshop) {
+  const { data, error } = await supabase
+    .from("workshops")
+    .update(workshop)
+    .eq("id", id)
+    .select("id, title, details, location_name, lat, lng, starts_at, ends_at, created_at")
     .maybeSingle();
-  return !!data;
+
+  if (error) throw error;
+  if (!data) throw new Error("not_allowed");
+  return data;
+}
+
+export async function deleteWorkshop(id) {
+  const { data, error } = await supabase
+    .from("workshops")
+    .delete()
+    .eq("id", id)
+    .select("id")
+    .maybeSingle();
+
+  if (error) throw error;
+  if (!data) throw new Error("not_allowed");
 }
 
 export async function setIssueStatus(issueId, status) {

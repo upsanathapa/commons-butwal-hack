@@ -14,8 +14,11 @@ import 'leaflet/dist/leaflet.css'
 import L from 'leaflet'
 import ReportForm from './components/ReportForm'
 import ReportCard from './components/ReportCard'
+import WorkshopForm from './components/WorkshopForm'
 import Timeline from './components/Timeline'
 import Logo from './components/Logo'
+import LanguageToggle from './components/LanguageToggle'
+import Notices from './components/Notices'
 import ResolutionProofs from './components/ResolutionProofs'
 import {
   fetchIssues,
@@ -29,7 +32,15 @@ import {
   setIssueStatus,
   fetchHelpers,
   toggleHelper,
+  fetchWorkshops,
+  createWorkshop,
+  updateWorkshop,
+  deleteWorkshop,
 } from './lib/api'
+import {
+  formatWorkshopDateTime,
+  workshopDateTimeInput,
+} from './lib/workshops'
 import { t, catLabel, getLang, setLang } from './lib/i18n'
 import { AI_HELP_CONTENT, findAIHelpTopic } from './lib/aiHelp'
 import {
@@ -47,6 +58,18 @@ import {
 } from './lib/helpers'
 
 const CENTER = [27.66875, 83.46506]
+const NOTICE_AUTH_RETURN_KEY = 'commons_notice_auth_return'
+
+function getInitialScreen() {
+  try {
+    if (sessionStorage.getItem(NOTICE_AUTH_RETURN_KEY) === 'notice-login') {
+      return 'notice-login'
+    }
+  } catch {
+    // Storage may be unavailable in restricted browser contexts.
+  }
+  return 'home'
+}
 
 function pinIcon(issue) {
   const { color, emoji } = categoryInfo(issue.category)
@@ -64,6 +87,14 @@ const pendingIcon = L.divIcon({
   html: '<div class="pending-pin"></div>',
   iconSize: [28, 28],
   iconAnchor: [14, 14],
+})
+
+const workshopIcon = L.divIcon({
+  className: 'workshop-pin-wrap',
+  html: '<span class="workshop-pin" aria-hidden="true">🎓</span>',
+  iconSize: [38, 38],
+  iconAnchor: [19, 19],
+  popupAnchor: [0, -18],
 })
 
 function complaintText(issue) {
@@ -173,14 +204,21 @@ function ResizeMapOnShow({ active }) {
 }
 
 export default function App() {
-  const [screen, setScreen] = useState('home')
+  const [screen, setScreen] = useState(getInitialScreen)
   const [chatInput, setChatInput] = useState('')
   const [chatMessages, setChatMessages] = useState([])
   const [showAbout, setShowAbout] = useState(false)
   const [lang, setLangState] = useState(getLang)
   const [issues, setIssues] = useState([])
+  const [workshops, setWorkshops] = useState([])
+  const [workshopsLoading, setWorkshopsLoading] = useState(true)
+  const [workshopNow, setWorkshopNow] = useState(0)
   const [loading, setLoading] = useState(true)
   const [pending, setPending] = useState(null)
+  const [workshopPlacement, setWorkshopPlacement] = useState(false)
+  const [movingWorkshopId, setMovingWorkshopId] = useState(null)
+  const [workshopDraft, setWorkshopDraft] = useState(null)
+  const [workshopSaving, setWorkshopSaving] = useState(false)
   const [category, setCategory] = useState('All')
   const [statusFilter, setStatusFilter] = useState('All Status')
   const [query, setQuery] = useState('')
@@ -194,6 +232,8 @@ export default function App() {
   const [flagCounts, setFlagCounts] = useState({})
   const [helpers, setHelpers] = useState({ counts: {}, mine: {} })
   const [admin, setAdmin] = useState(false)
+  const [adminLoading, setAdminLoading] = useState(false)
+  const [adminCheckError, setAdminCheckError] = useState(false)
   const [showHow, setShowHow] = useState(() => {
     try {
       return !localStorage.getItem('commons_seen_how')
@@ -202,6 +242,7 @@ export default function App() {
     }
   })
   const markerRefs = useRef({})
+  const workshopMarkerRefs = useRef({})
   const openedFromLink = useRef(false)
 
   function switchLang(next) {
@@ -212,6 +253,14 @@ export default function App() {
   useEffect(() => {
     document.documentElement.lang = lang
   }, [lang])
+
+  useEffect(() => {
+    try {
+      sessionStorage.removeItem(NOTICE_AUTH_RETURN_KEY)
+    } catch {
+      // Storage may be unavailable in restricted browser contexts.
+    }
+  }, [])
 
   // Get the current session and listen for authentication changes
   useEffect(() => {
@@ -231,25 +280,80 @@ export default function App() {
 
   // Check whether the logged-in user is an admin
   useEffect(() => {
+    let active = true
     if (!user) {
       setAdmin(false)
-      return
+      setAdminLoading(false)
+      setAdminCheckError(false)
+      return () => {
+        active = false
+      }
     }
-    isAdmin().then(setAdmin)
+    setAdminLoading(true)
+    setAdminCheckError(false)
+    isAdmin()
+      .then((value) => {
+        if (!active) return
+        setAdmin(value)
+        if (value) {
+          setScreen((current) =>
+            current === 'notice-login' ? 'notice-admin' : current
+          )
+        }
+      })
+      .catch((error) => {
+        console.error('Could not check admin access:', error)
+        if (active) {
+          setAdmin(false)
+          setAdminCheckError(true)
+          notify('error', 'notice_admin_check_error')
+        }
+      })
+      .finally(() => {
+        if (active) setAdminLoading(false)
+      })
+
+    return () => {
+      active = false
+    }
   }, [user])
 
-  async function signInWithGoogle() {
-    await supabase.auth.signInWithOAuth({
+  async function signInWithGoogle(returnToNotices = false) {
+    if (returnToNotices) {
+      try {
+        sessionStorage.setItem(NOTICE_AUTH_RETURN_KEY, 'notice-login')
+      } catch (error) {
+        console.error('Could not preserve the notice page during sign-in:', error)
+        notify('error', 'notice_login_error')
+        return
+      }
+    }
+
+    const { error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: {
         redirectTo: window.location.origin,
         queryParams: { prompt: 'select_account' },
       },
     })
+    if (error) {
+      if (returnToNotices) {
+        sessionStorage.removeItem(NOTICE_AUTH_RETURN_KEY)
+      }
+      console.error('Google sign-in failed:', error)
+      notify('error', 'notice_login_error')
+    }
   }
 
   async function signOut() {
     await supabase.auth.signOut()
+  }
+
+  async function signOutFromNotices() {
+    const { error } = await supabase.auth.signOut()
+    if (error) throw error
+    setScreen('notices')
+    notify('ok', 'notice_logout_success')
   }
 
   function notify(type, key) {
@@ -282,6 +386,148 @@ export default function App() {
   useEffect(() => {
     loadIssues()
   }, [])
+
+  useEffect(() => {
+    let active = true
+    fetchWorkshops()
+      .then((data) => {
+        if (active) {
+          setWorkshopNow(Date.now())
+          setWorkshops(data)
+        }
+      })
+      .catch((error) => {
+        console.error('Could not load workshops:', error)
+        if (active) {
+          setToast({ type: 'error', key: 'workshop_load_error' })
+          window.setTimeout(() => setToast(null), 3500)
+        }
+      })
+      .finally(() => {
+        if (active) setWorkshopsLoading(false)
+      })
+
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setWorkshopNow(Date.now()), 60_000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  function handleMapPick(position) {
+    if (workshopPlacement) {
+      if (!admin) return
+      setWorkshopPlacement(false)
+      setWorkshopDraft({
+        id: null,
+        title: '',
+        details: '',
+        location_name: '',
+        lat: position.lat,
+        lng: position.lng,
+        starts_at: '',
+        ends_at: '',
+      })
+      return
+    }
+
+    if (movingWorkshopId) {
+      if (!admin) return
+      const current = workshops.find((item) => item.id === movingWorkshopId)
+      setMovingWorkshopId(null)
+      if (!current) return
+      setWorkshopDraft({
+        ...current,
+        lat: position.lat,
+        lng: position.lng,
+        starts_at: workshopDateTimeInput(current.starts_at),
+        ends_at: workshopDateTimeInput(current.ends_at),
+      })
+      return
+    }
+
+    setPending(position)
+  }
+
+  function startWorkshopPlacement() {
+    if (!admin) return
+    setPending(null)
+    setWorkshopDraft(null)
+    setMovingWorkshopId(null)
+    setWorkshopPlacement(true)
+    setTab('workshops')
+  }
+
+  function cancelWorkshopPlacement() {
+    setWorkshopPlacement(false)
+    setMovingWorkshopId(null)
+  }
+
+  function startWorkshopEditing(workshop) {
+    if (!admin) return
+    setWorkshopPlacement(false)
+    setMovingWorkshopId(null)
+    setWorkshopDraft({
+      ...workshop,
+      starts_at: workshopDateTimeInput(workshop.starts_at),
+      ends_at: workshopDateTimeInput(workshop.ends_at),
+    })
+  }
+
+  function startWorkshopMove(workshop) {
+    if (!admin) return
+    setPending(null)
+    setWorkshopDraft(null)
+    setWorkshopPlacement(false)
+    setMovingWorkshopId(workshop.id)
+  }
+
+  async function handleWorkshopSubmit(draft) {
+    if (!admin || workshopSaving) return
+    setWorkshopSaving(true)
+    const workshop = {
+      title: draft.title.trim(),
+      details: draft.details.trim(),
+      location_name: draft.location_name.trim(),
+      lat: draft.lat,
+      lng: draft.lng,
+      starts_at: draft.starts_at,
+      ends_at: draft.ends_at,
+    }
+
+    try {
+      const saved = draft.id
+        ? await updateWorkshop(draft.id, workshop)
+        : await createWorkshop(workshop)
+      setWorkshops((current) => [
+        ...current.filter((item) => item.id !== saved.id),
+        saved,
+      ])
+      setWorkshopDraft(null)
+      notify('ok', draft.id ? 'workshop_update_success' : 'workshop_add_success')
+    } catch (error) {
+      console.error('Could not save workshop:', error)
+      notify('error', 'workshop_save_error')
+    } finally {
+      setWorkshopSaving(false)
+    }
+  }
+
+  async function handleWorkshopDelete(workshop) {
+    if (!admin || !window.confirm(t('workshop_delete_confirm'))) return
+    try {
+      await deleteWorkshop(workshop.id)
+      setWorkshops((current) => current.filter((item) => item.id !== workshop.id))
+      setWorkshopDraft((current) => current?.id === workshop.id ? null : current)
+      notify('ok', 'workshop_delete_success')
+    } catch (error) {
+      console.error('Could not delete workshop:', error)
+      notify('error', 'workshop_delete_error')
+    }
+  }
 
   async function addIssue(details) {
     try {
@@ -414,6 +660,11 @@ export default function App() {
     setTimeout(() => markerRefs.current[issue.id]?.openPopup(), 900)
   }
 
+  function selectWorkshop(workshop) {
+    setTarget({ lat: workshop.lat, lng: workshop.lng })
+    setTimeout(() => workshopMarkerRefs.current[workshop.id]?.openPopup(), 900)
+  }
+
   // Opens the right pin when someone visits a shared link like /?issue=...
   useEffect(() => {
     if (openedFromLink.current || issues.length === 0) return
@@ -453,6 +704,14 @@ export default function App() {
     )
   }, [issues, category, statusFilter, query, sort, user, flagCounts])
 
+  const activeWorkshops = useMemo(
+    () =>
+      workshops
+        .filter((workshop) => new Date(workshop.ends_at).getTime() > workshopNow)
+        .sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at)),
+    [workshops, workshopNow]
+  )
+
   const fixed = issues.filter((i) => isFixed(i)).length
   const confirmations = issues.reduce((sum, i) => sum + i.confirmations, 0)
 
@@ -478,8 +737,12 @@ export default function App() {
           <div className="landing-orb landing-orb-lime" aria-hidden="true" />
           <div className="landing-orb landing-orb-blue" aria-hidden="true" />
           <div className="landing-content">
+          <LanguageToggle
+            lang={lang}
+            onChange={switchLang}
+          />
             <p className="landing-eyebrow">COMMUNITY • CARE • ACTION</p>
-            <h1>Sudhaar Butwal</h1>
+          <h1>Common Butwal</h1>
             <p className="landing-lead">
               Helpful local guidance and a map for a better neighbourhood.
             </p>
@@ -507,6 +770,12 @@ export default function App() {
                 <span className="landing-card-arrow" aria-hidden="true">→</span>
               </button>
             </div>
+            <button
+              className="landing-notices-link"
+              onClick={() => setScreen('notices')}
+            >
+              {t('notice_card_title')} →
+            </button>
           </div>
         </main>
       )}
@@ -580,6 +849,21 @@ export default function App() {
             </form>
           </section>
         </main>
+      )}
+
+      {screen.startsWith('notice') && (
+        <Notices
+          screen={screen}
+          onScreenChange={setScreen}
+          lang={lang}
+          onLangChange={switchLang}
+          user={user}
+          admin={admin}
+          adminLoading={adminLoading}
+          adminCheckError={adminCheckError}
+          onAdminLogin={() => signInWithGoogle(true)}
+          onAdminLogout={signOutFromNotices}
+        />
       )}
 
       <div className="app" style={{ display: screen === 'map' ? 'flex' : 'none' }}>
@@ -684,6 +968,12 @@ export default function App() {
             >
               {t('tabReport')}
             </button>
+            <button
+              className={`tab ${tab === 'workshops' ? 'tab-on' : ''}`}
+              onClick={() => setTab('workshops')}
+            >
+              {t('tabWorkshops')} ({activeWorkshops.length})
+            </button>
           </div>
 
           {tab === 'issues' && (
@@ -783,6 +1073,63 @@ export default function App() {
             </div>
           )}
 
+          {tab === 'workshops' && (
+            <div className="list workshop-list">
+              <div className="workshop-list-header">
+                <h2>{t('tabWorkshops')}</h2>
+                {admin ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={startWorkshopPlacement}
+                  >
+                    {t('workshop_add')}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => signInWithGoogle()}
+                    disabled={adminLoading}
+                  >
+                    {t(adminLoading ? 'workshop_checking_admin' : 'workshop_admin_login')}
+                  </button>
+                )}
+              </div>
+              {user && !admin && !adminLoading && (
+                <p className="workshop-admin-note" role={adminCheckError ? 'alert' : 'status'}>
+                  {t(
+                    adminCheckError
+                      ? 'notice_admin_check_error'
+                      : 'workshop_admin_access_missing'
+                  )}
+                </p>
+              )}
+              {workshopsLoading ? (
+                <p className="empty">{t('workshop_loading')}</p>
+              ) : activeWorkshops.length === 0 ? (
+                <p className="empty">{t('workshop_empty')}</p>
+              ) : (
+                activeWorkshops.map((workshop) => (
+                  <button
+                    key={workshop.id}
+                    className="card workshop-list-card"
+                    onClick={() => selectWorkshop(workshop)}
+                  >
+                    <span className="workshop-list-icon" aria-hidden="true">🎓</span>
+                    <span className="card-body">
+                      <span className="card-title">{workshop.title}</span>
+                      <span className="card-meta">
+                        {formatWorkshopDateTime(workshop.starts_at, lang)}
+                      </span>
+                      <span className="card-meta">{workshop.location_name}</span>
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+
           <div className="sidebar-foot">
             {t('hotline')} <b>1111</b>
           </div>
@@ -811,7 +1158,7 @@ export default function App() {
               </LayersControl.BaseLayer>
             </LayersControl>
 
-            <ClickHandler onPick={setPending} />
+            <ClickHandler onPick={handleMapPick} />
             <FlyTo target={target} />
             <Locator
               tick={locateTick}
@@ -987,11 +1334,92 @@ export default function App() {
                 </Marker>
               )
             })}
+
+            {workshopDraft && (
+              !workshopDraft.id ||
+              workshops.some(
+                (item) =>
+                  item.id === workshopDraft.id &&
+                  (Number(item.lat) !== Number(workshopDraft.lat) ||
+                    Number(item.lng) !== Number(workshopDraft.lng))
+              )
+            ) && (
+              <Marker
+                position={[workshopDraft.lat, workshopDraft.lng]}
+                icon={workshopIcon}
+                interactive={false}
+                keyboard={false}
+              />
+            )}
+
+            {activeWorkshops.map((workshop) => (
+              <Marker
+                key={workshop.id}
+                position={[workshop.lat, workshop.lng]}
+                icon={workshopIcon}
+                ref={(marker) => {
+                  if (marker) workshopMarkerRefs.current[workshop.id] = marker
+                }}
+              >
+                <Popup>
+                  <div className="popup workshop-popup">
+                    <div className="popup-title">{workshop.title}</div>
+                    <p className="popup-desc">{workshop.details}</p>
+                    <div className="workshop-popup-location">{workshop.location_name}</div>
+                    <div className="workshop-popup-time">
+                      <div>
+                        <b>{t('workshop_starts')}:</b>{' '}
+                        {formatWorkshopDateTime(workshop.starts_at, lang)}
+                      </div>
+                      <div>
+                        <b>{t('workshop_ends')}:</b>{' '}
+                        {formatWorkshopDateTime(workshop.ends_at, lang)}
+                      </div>
+                    </div>
+                    <a
+                      className="workshop-directions"
+                      href={`https://www.google.com/maps/dir/?api=1&destination=${workshop.lat},${workshop.lng}`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {t('workshop_directions')}
+                    </a>
+                    {admin && (
+                      <div className="workshop-admin-actions">
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          onClick={() => startWorkshopEditing(workshop)}
+                        >
+                          {t('workshop_edit')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          onClick={() => startWorkshopMove(workshop)}
+                        >
+                          {t('workshop_move')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          onClick={() => handleWorkshopDelete(workshop)}
+                        >
+                          {t('workshop_delete')}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </Popup>
+              </Marker>
+            ))}
           </MapContainer>
 
-          {!pending && <div className="hint">{t('hint')}</div>}
+          {!pending && !workshopPlacement && !movingWorkshopId && !workshopDraft && (
+            <div className="hint">{t('hint')}</div>
+          )}
 
-          {!pending && (
+          {!pending && !workshopPlacement && !movingWorkshopId && !workshopDraft && (
             <div className="map-tools">
               <button className="tool-btn" onClick={() => setLocateTick((n) => n + 1)}>
                 📍 {t('loc_btn')}
@@ -1004,6 +1432,26 @@ export default function App() {
                   {t('loc_here')}
                 </button>
               )}
+              {admin && (
+                <button className="tool-btn tool-primary" onClick={startWorkshopPlacement}>
+                  🎓 {t('workshop_add')}
+                </button>
+              )}
+            </div>
+          )}
+
+          {(workshopPlacement || movingWorkshopId) && (
+            <div className="workshop-placement-hint" role="status">
+              <span>
+                {t(workshopPlacement ? 'workshop_place_prompt' : 'workshop_move_prompt')}
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={cancelWorkshopPlacement}
+              >
+                {t('form_cancel')}
+              </button>
             </div>
           )}
 
@@ -1013,6 +1461,16 @@ export default function App() {
               onSubmit={addIssue}
               onCancel={() => setPending(null)}
               user={user}
+            />
+          )}
+
+          {workshopDraft && (
+            <WorkshopForm
+              key={workshopDraft.id || 'new-workshop'}
+              workshop={workshopDraft}
+              onSubmit={handleWorkshopSubmit}
+              onCancel={() => setWorkshopDraft(null)}
+              saving={workshopSaving}
             />
           )}
         </div>
